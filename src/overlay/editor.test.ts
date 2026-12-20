@@ -6,8 +6,10 @@ import type { Editor as EditorType } from "./editor";
 
 const api = vi.hoisted(() => ({
   overlayReady: vi.fn(() => Promise.resolve()),
+  overlayRegion: vi.fn(() => Promise.resolve()),
   overlayCancel: vi.fn(() => Promise.resolve()),
   overlayFinish: vi.fn((): Promise<void> => Promise.resolve()),
+  overlayCopyFrame: vi.fn((): Promise<void> => Promise.resolve()),
   logMetric: vi.fn(() => Promise.resolve()),
   updateSettings: vi.fn(() => Promise.resolve()),
 }));
@@ -171,6 +173,18 @@ function withAnnotation(): void {
 }
 
 describe("ready reporting", () => {
+  it("keeps the next frame when an older reset is delayed, and rejects a late cancelled frame", () => {
+    editor.onFrame({ ...payload, captureId: 8 }, new Uint8ClampedArray(0));
+    editor.reset(7);
+    expect(editor.getView().captureId).toBe(8);
+    editor.reset(8);
+    expect(editor.getView().captureId).toBeNull();
+    editor.onFrame({ ...payload, captureId: 8 }, new Uint8ClampedArray(0));
+    expect(editor.getView().captureId).toBeNull();
+    editor.onFrame({ ...payload, captureId: 9 }, new Uint8ClampedArray(0));
+    expect(editor.getView().captureId).toBe(9);
+  });
+
   it("reports ready after the new frame is committed, not synchronously", () => {
     editor.onFrame(payload, new Uint8ClampedArray(0));
     expect(api.overlayReady).not.toHaveBeenCalled();
@@ -203,6 +217,23 @@ describe("ready reporting", () => {
 });
 
 describe("full screen hotkey", () => {
+  it("only sends the full-screen region after the window is shown, even if rAF is throttled", async () => {
+    const { watchLiveRegion } = await import("./live");
+    vi.stubGlobal("MutationObserver", class { observe() {} });
+    let acknowledge!: () => void;
+    const ready = new Promise<void>((resolve) => (acknowledge = resolve));
+    api.overlayReady.mockImplementationOnce(() => ready);
+    watchLiveRegion(editor, { querySelectorAll: () => [] } as unknown as HTMLElement);
+    editor.onFrame({ ...payload, selectAll: true }, new Uint8ClampedArray(0));
+    vi.advanceTimersByTime(60);
+    expect(api.overlayReady).toHaveBeenCalledOnce();
+    expect(api.overlayRegion).not.toHaveBeenCalled();
+    acknowledge();
+    await ready;
+    vi.advanceTimersByTime(20);
+    expect(api.overlayRegion).toHaveBeenCalledWith(1, [{ x: -8, y: -8, w: 816, h: 616, r: 0 }]);
+  });
+
   it("opens with the whole monitor selected", () => {
     editor.onFrame({ ...payload, selectAll: true }, new Uint8ClampedArray(0));
     expect(editor.getView().selection).toMatchObject({ x: 0, y: 0, w: 800, h: 600 });
@@ -236,6 +267,7 @@ describe("key auto-repeat", () => {
     expect(api.overlayCancel).not.toHaveBeenCalled();
     key("Escape");
     expect(api.overlayCancel).toHaveBeenCalledTimes(1);
+    expect(api.overlayCancel).toHaveBeenCalledWith(payload.captureId);
   });
 
   it("does not finish on a held Enter", () => {
@@ -435,6 +467,150 @@ describe("canvas click", () => {
     doc.activeElement = button;
     drag([160, 160], [170, 170]);
     expect(button.blur).toHaveBeenCalled();
+  });
+});
+
+describe("native selection hand-off", () => {
+  const area = { captureId: 1, x: 120, y: 180, w: 360, h: 240, endX: 120, endY: 180 };
+  const copy = { captureId: 1, code: "KeyC", ctrlKey: true, shiftKey: false, expectedCrop: [120, 180, 360, 240] as const };
+
+  it("accepts Ctrl+A at the idle hand-off without allowing an unbounded copy", () => {
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    editor.adoptShortcut({ ...copy, code: "KeyA", expectedCrop: null });
+    expect(editor.getView().selection).toEqual({ x: 0, y: 0, w: 800, h: 600 });
+    editor.onFrame({ ...payload, captureId: 2 }, new Uint8ClampedArray(0));
+    editor.adoptSelection({ ...area, captureId: 2 });
+    editor.adoptShortcut({ ...copy, captureId: 2, expectedCrop: null });
+    expect(api.overlayCopyFrame).not.toHaveBeenCalled();
+  });
+
+  it("does not export an expanded crop or a new drawing for an older queued command", async () => {
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    editor.adoptSelection(area);
+    key("KeyA", false, "a", { ctrlKey: true });
+    expect(editor.getView().selection).toEqual({ x: 0, y: 0, w: 800, h: 600 });
+    editor.adoptShortcut(copy);
+    expect(api.overlayCopyFrame).not.toHaveBeenCalled();
+    editor.onFrame({ ...payload, captureId: 2 }, new Uint8ClampedArray(0));
+    editor.adoptSelection({ ...area, captureId: 2 });
+    editor.setTool("rect");
+    drag([160, 220], [250, 300]);
+    editor.closeInput();
+    editor.adoptShortcut({ ...copy, captureId: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.overlayFinish).not.toHaveBeenCalled();
+  });
+
+  it("requires the exact physical bounds for a queued copy", () => {
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    editor.adoptSelection(area);
+    editor.adoptShortcut({ ...copy, expectedCrop: [120, 180, 359, 240] });
+    expect(api.overlayCopyFrame).not.toHaveBeenCalled();
+  });
+
+  it("cancels a queued copy as soon as the user picks a masking tool on the toolbar", () => {
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    editor.adoptSelection(area);
+    editor.setTool("blur");
+    editor.adoptShortcut(copy);
+    expect(api.overlayCopyFrame).not.toHaveBeenCalled();
+    expect(editor.getView().tool).toBe("blur");
+  });
+
+  it("uses physical pixels and preserves the release corner on a scaled monitor", () => {
+    Object.assign(window, { devicePixelRatio: 1.5 });
+    editor.onFrame({ ...payload, width: 1200, height: 900 }, new Uint8ClampedArray(0));
+    editor.adoptSelection(area);
+    expect(editor.getView()).toMatchObject({
+      phase: "ready", settled: true, selection: { x: 80, y: 120, w: 240, h: 160 }, corner: { right: false, bottom: false },
+    });
+    editor.adoptShortcut(copy);
+    expect(api.overlayCopyFrame).toHaveBeenCalledWith(expect.objectContaining({ origin: [120, 180], width: 360, height: 240 }));
+    editor.adoptShortcut(copy);
+    expect(api.overlayCopyFrame).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards a stale or invalid selection and never overrides a gesture in the new frame", () => {
+    editor.onFrame({ ...payload, captureId: 2 }, new Uint8ClampedArray(0));
+    editor.adoptSelection(area);
+    editor.adoptSelection({ ...area, captureId: 2, x: -1 });
+    editor.adoptSelection({ ...area, captureId: 2, w: 4 });
+    editor.adoptSelection({ ...area, captureId: 2, h: 800 });
+    expect(editor.getView().selection).toBeNull();
+    drag([100, 100], [200, 200]);
+    editor.adoptSelection({ ...area, captureId: 2 });
+    editor.adoptShortcut(copy);
+    expect(editor.getView().selection).toMatchObject({ x: 100, y: 100, w: 100, h: 100 });
+    expect(api.overlayCopyFrame).not.toHaveBeenCalled();
+  });
+
+  it("keeps normal editing, tool shortcuts and undo after the hand-off", () => {
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    editor.adoptSelection(area);
+    editor.adoptShortcut({ ...copy, code: "KeyR", ctrlKey: false });
+    drag([160, 220], [250, 300]);
+    editor.closeInput();
+    expect(editor.getView()).toMatchObject({ tool: "rect", canUndo: true });
+    key("KeyZ", false, "z", { ctrlKey: true });
+    expect(editor.getView()).toMatchObject({ canUndo: false, canRedo: true });
+  });
+
+  it("handles Windows Ctrl+C without a physical key code after a native gesture", () => {
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    editor.adoptSelection(area);
+    key("Unidentified", false, "с", { ctrlKey: true });
+    expect(api.overlayCopyFrame).toHaveBeenCalledWith(expect.objectContaining({ origin: [120, 180], width: 360, height: 240 }));
+  });
+});
+
+describe("Windows copy from the original frame", () => {
+  it("uses physical crop coordinates, including a reverse drag on a scaled monitor", async () => {
+    Object.assign(window, { devicePixelRatio: 1.5 });
+    editor.onFrame({ ...payload, width: 1200, height: 900 }, new Uint8ClampedArray(0));
+    drag([300, 240], [80, 60]);
+    await editor.finish("copy");
+    expect(api.overlayCopyFrame).toHaveBeenCalledWith(
+      expect.objectContaining({ captureId: 1, action: "copy", format: "png", origin: [120, 90], width: 330, height: 270, tools: {} }),
+    );
+    expect(api.overlayFinish).not.toHaveBeenCalled();
+  });
+
+  it("always exports the flattened image for a blur even without any numbered marks", async () => {
+    vi.stubGlobal("ImageData", class {});
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    drag([60, 60], [500, 300]);
+    editor.setTool("blur");
+    drag([90, 90], [180, 180]);
+    expect(editor.getView().markCount).toBe(0);
+    await editor.finish("copy");
+    expect(api.overlayCopyFrame).not.toHaveBeenCalled();
+    expect(api.overlayFinish).toHaveBeenCalledWith(expect.any(Uint8Array), expect.objectContaining({ tools: { blur: 1 } }));
+  });
+
+  it("preserves selection for a manual retry if the clipboard is busy", async () => {
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    drag([80, 90], [200, 200]);
+    api.overlayCopyFrame.mockRejectedValueOnce("clipboard busy");
+    await editor.finish("copy");
+    expect(editor.getView()).toMatchObject({ busy: null, phase: "ready", notice: { key: "overlay.notices.copyFailed" } });
+    expect(api.overlayFinish).not.toHaveBeenCalled();
+    await editor.finish("copy");
+    expect(api.overlayCopyFrame).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not discard a blur that is still being dragged when Ctrl+C is pressed", async () => {
+    vi.stubGlobal("ImageData", class {});
+    editor.onFrame(payload, new Uint8ClampedArray(0));
+    drag([60, 60], [500, 300]);
+    editor.setTool("blur");
+    canvas.events.fire("pointerdown", pointer(100, 100));
+    canvas.events.fire("pointermove", pointer(230, 160));
+    key("KeyC", false, "c", { ctrlKey: true });
+    expect(api.overlayCopyFrame).not.toHaveBeenCalled();
+    expect(api.overlayFinish).not.toHaveBeenCalled();
+    canvas.events.fire("pointerup", pointer(230, 160));
+    await editor.finish("copy");
+    expect(api.overlayFinish).toHaveBeenCalledWith(expect.any(Uint8Array), expect.objectContaining({ tools: { blur: 1 } }));
   });
 });
 

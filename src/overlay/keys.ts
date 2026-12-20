@@ -94,9 +94,13 @@ export interface KeyInput {
   altKey: boolean;
 }
 
-/** Some input methods report an empty `code`; derive it from a Latin letter key then. */
-function codeOf(e: KeyInput): string {
-  if (e.code) return e.code;
+/** WebView2 can omit the scan code. Match the letter's usual key on a Russian Windows keyboard. */
+function codeOf(e: KeyInput, mac: boolean): string {
+  if (e.code && (mac || e.code !== "Unidentified")) return e.code;
+  if (!mac && e.key.length === 1) {
+    const index = "йцукенгшщзфывапролдячсмить".indexOf(e.key.toLowerCase());
+    if (index >= 0) return "Key" + "QWERTYUIOPASDFGHJKLZXCVBNM"[index];
+  }
   return /^[a-z]$/i.test(e.key) ? `Key${e.key.toUpperCase()}` : e.key;
 }
 
@@ -113,7 +117,7 @@ export function isRepeatable(cmd: CommandId): boolean {
 function chordMatches(c: Chord, e: KeyInput, mac: boolean): boolean {
   if (mac ? e.ctrlKey : e.metaKey) return false;
   const mod = mac ? e.metaKey : e.ctrlKey;
-  return c.code === codeOf(e) && !!c.mod === mod && !!c.shift === e.shiftKey && !!c.alt === e.altKey;
+  return c.code === codeOf(e, mac) && !!c.mod === mod && !!c.shift === e.shiftKey && !!c.alt === e.altKey;
 }
 
 export function matchKey(e: KeyInput, mac: boolean): CommandId | null {

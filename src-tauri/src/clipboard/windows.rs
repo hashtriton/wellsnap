@@ -15,6 +15,8 @@
 //! header and shifts the picture by three pixels. The system synthesizes CF_DIB and CF_BITMAP on demand.
 
 use super::{ClipPayload, ClipboardError};
+use crate::capture::Frame;
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -42,12 +44,34 @@ const OPEN_RETRY_DELAY: Duration = Duration::from_millis(25);
 pub fn write(payload: &ClipPayload) -> Result<(), ClipboardError> {
     // Everything is encoded before the clipboard is opened: decoding a 4K PNG takes a while and other apps
     // cannot use the clipboard while it is open.
-    let items = build_items(payload)?;
+    write_items(build_items(payload)?, || true)
+}
+
+pub fn copy_frame(
+    frame: &Frame,
+    origin: (u32, u32),
+    width: u32,
+    height: u32,
+    still_current: impl FnOnce() -> bool,
+) -> Result<(), ClipboardError> {
+    let image = frame_crop(frame, origin, width, height)?;
+    let png = encode_frame_png(&image).map_err(|e| ClipboardError::Failed(format!("PNG encode: {e}")))?;
+    // Both formats use the same cropped pixels. No need to decode our own PNG for the bitmap.
+    let items = image_items(&png, &image)?;
+    drop(png);
+    drop(image);
+    write_items(items.into(), still_current)
+}
+
+fn write_items(items: Vec<(u32, Global)>, still_current: impl FnOnce() -> bool) -> Result<(), ClipboardError> {
     if items.is_empty() {
         return Err(ClipboardError::Failed("nothing to copy".into()));
     }
     let owner = owner_window()?;
     let _open = OpenClipboardGuard::open(owner)?;
+    if !still_current() {
+        return Err(ClipboardError::Failed("stale capture".into()));
+    }
     unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Failed(format!("EmptyClipboard: {e}")))?;
     for (format, data) in items {
         // After a successful SetClipboardData the system owns the memory; on failure `data` frees it.
@@ -82,11 +106,8 @@ fn build_items(payload: &ClipPayload) -> Result<Vec<(u32, Global)>, ClipboardErr
         items.push((registered("Preferred DropEffect")?, global_from(&1u32.to_le_bytes())?));
     }
     if let Some(png) = &payload.image_png {
-        items.push((registered("PNG")?, global_from(png)?));
         let image = decode_png(png).map_err(|e| ClipboardError::Failed(format!("PNG decode: {e}")))?;
-        let size = dibv5_size(image.width, image.height)
-            .ok_or_else(|| ClipboardError::Failed(format!("bitmap too large: {}x{}", image.width, image.height)))?;
-        items.push((u32::from(CF_DIBV5.0), global_with(size, |out| write_dibv5(&image, out))?));
+        items.extend(image_items(png, &image)?);
     }
     if let Some(html) = &payload.html {
         items.push((registered("HTML Format")?, global_from(&cf_html(html))?));
@@ -289,16 +310,70 @@ fn cf_html(fragment: &str) -> Vec<u8> {
     out
 }
 
-struct DecodedImage {
+fn image_items(png: &[u8], image: &DecodedImage<'_>) -> Result<[(u32, Global); 2], ClipboardError> {
+    let size = dibv5_size(image.width, image.height)
+        .ok_or_else(|| ClipboardError::Failed(format!("bitmap too large: {}x{}", image.width, image.height)))?;
+    Ok([
+        (registered("PNG")?, global_from(png)?),
+        (u32::from(CF_DIBV5.0), global_with(size, |out| write_dibv5(image, out))?),
+    ])
+}
+
+struct DecodedImage<'a> {
     width: u32,
     height: u32,
     /// 1 gray, 2 gray + alpha, 3 RGB, 4 RGBA; 8 bits per sample.
     channels: usize,
     line_size: usize,
-    data: Vec<u8>,
+    data: Cow<'a, [u8]>,
 }
 
-fn decode_png(png: &[u8]) -> Result<DecodedImage, String> {
+/// Borrow contiguous pixels for a full-width selection. Otherwise pack only the selected part of each
+/// row: the PNG and the DIB must never contain a pixel outside the rectangle.
+fn frame_crop(
+    frame: &Frame,
+    (x, y): (u32, u32),
+    width: u32,
+    height: u32,
+) -> Result<DecodedImage<'_>, ClipboardError> {
+    let expected_len = (frame.width as usize).checked_mul(frame.height as usize).and_then(|n| n.checked_mul(4));
+    if width == 0
+        || height == 0
+        || x.checked_add(width).is_none_or(|right| right > frame.width)
+        || y.checked_add(height).is_none_or(|bottom| bottom > frame.height)
+        || expected_len != Some(frame.rgba.len())
+    {
+        return Err(ClipboardError::Failed("invalid frame crop".into()));
+    }
+    let stride = frame.width as usize * 4;
+    let start = y as usize * stride + x as usize * 4;
+    let line_size = width as usize * 4;
+    let len = line_size * height as usize;
+    let data = if line_size == stride || height == 1 {
+        Cow::Borrowed(&frame.rgba[start..start + len])
+    } else {
+        let mut pixels = Vec::with_capacity(len);
+        for row in frame.rgba[start..].chunks(stride).take(height as usize) {
+            pixels.extend_from_slice(&row[..line_size]);
+        }
+        Cow::Owned(pixels)
+    };
+    Ok(DecodedImage { width, height, channels: 4, line_size, data })
+}
+
+fn encode_frame_png(image: &DecodedImage<'_>) -> Result<Vec<u8>, png::EncodingError> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, image.width, image.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&image.data)?;
+    writer.finish()?;
+    Ok(out)
+}
+
+fn decode_png(png: &[u8]) -> Result<DecodedImage<'static>, String> {
     // Our own PNG: the default 64 MiB decoder limit would reject a large multi-monitor capture.
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png), png::Limits { bytes: usize::MAX });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -316,7 +391,7 @@ fn decode_png(png: &[u8]) -> Result<DecodedImage, String> {
     if info.bit_depth != png::BitDepth::Eight {
         return Err(format!("unexpected bit depth {:?}", info.bit_depth));
     }
-    Ok(DecodedImage { width: info.width, height: info.height, channels, line_size: info.line_size, data })
+    Ok(DecodedImage { width: info.width, height: info.height, channels, line_size: info.line_size, data: data.into() })
 }
 
 const DIBV5_HEADER: usize = 124;
@@ -331,7 +406,7 @@ fn dibv5_size(width: u32, height: u32) -> Option<usize> {
 }
 
 /// BITMAPV5HEADER + bottom-up BGRA rows into `out`, which holds exactly `dibv5_size` bytes.
-fn write_dibv5(image: &DecodedImage, out: &mut [u8]) {
+fn write_dibv5(image: &DecodedImage<'_>, out: &mut [u8]) {
     let (w, h) = (image.width as usize, image.height as usize);
     let row_bytes = w * 4;
     let put = |out: &mut [u8], at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -355,12 +430,18 @@ fn write_dibv5(image: &DecodedImage, out: &mut [u8]) {
         let src = &image.data[y * image.line_size..y * image.line_size + w * ch];
         let dst_start = (h - 1 - y) * row_bytes;
         let dst = &mut pixels[dst_start..dst_start + row_bytes];
+        if ch == 4 {
+            // The frozen frame is always RGBA. Fixed-size pixels let the compiler vectorize the channel swap.
+            for (px, &[r, g, b, a]) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+                *px = [b, g, r, a];
+            }
+            continue;
+        }
         for (px, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.chunks_exact(ch)) {
             let (r, g, b, a) = match ch {
                 1 => (s[0], s[0], s[0], 255),
                 2 => (s[0], s[0], s[0], s[1]),
-                3 => (s[0], s[1], s[2], 255),
-                _ => (s[0], s[1], s[2], s[3]),
+                _ => (s[0], s[1], s[2], 255),
             };
             *px = [b, g, r, a];
         }
@@ -495,8 +576,97 @@ mod tests {
     }
 
     #[test]
+    fn frame_copy_png_and_dib_have_the_exact_selected_pixels() {
+        let rgba = (0..20u8).flat_map(|i| [i, 80 + i, 160 + i, 255]).collect();
+        let frame = Frame { width: 5, height: 4, rgba, capture_ms: 0.0 };
+        // Odd width, last row and column, non-zero origin. Each input row has two unselected pixels.
+        let image = frame_crop(&frame, (2, 2), 3, 2).unwrap();
+        let expected: Vec<u8> = [12, 13, 14, 17, 18, 19].into_iter().flat_map(|i| [i, 80 + i, 160 + i, 255]).collect();
+        assert_eq!(image.data.as_ref(), expected.as_slice());
+        let decoded = decode_png(&encode_frame_png(&image).unwrap()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (3, 2));
+        assert_eq!(decoded.data, image.data);
+        let mut via_png = vec![0; dibv5_size(3, 2).unwrap()];
+        let mut direct = via_png.clone();
+        write_dibv5(&decoded, &mut via_png);
+        write_dibv5(&image, &mut direct);
+        assert_eq!(direct, via_png);
+        assert_eq!(&direct[124..128], &[177, 97, 17, 255]);
+
+        // Check the actual registered formats and movable blocks passed to SetClipboardData,
+        // without replacing anything on the user's clipboard. GlobalAlloc may round sizes up.
+        let png = encode_frame_png(&image).unwrap();
+        let [(png_id, png_block), (dib_id, dib_block)] = image_items(&png, &image).unwrap();
+        assert_eq!(png_id, registered("PNG").unwrap());
+        assert_eq!(dib_id, u32::from(CF_DIBV5.0));
+        for (block, bytes) in [(png_block, &png), (dib_block, &direct)] {
+            unsafe {
+                assert!(windows::Win32::System::Memory::GlobalSize(block.0) >= bytes.len());
+                let p = GlobalLock(block.0).cast::<u8>();
+                assert!(!p.is_null());
+                assert_eq!(std::slice::from_raw_parts(p, bytes.len()), bytes.as_slice());
+                let _ = GlobalUnlock(block.0);
+            }
+        }
+
+        let whole = frame_crop(&frame, (0, 0), 5, 4).unwrap();
+        assert!(matches!(whole.data, Cow::Borrowed(_)));
+        assert_eq!(whole.data.as_ref(), frame.rgba.as_slice());
+        assert_eq!(frame_crop(&frame, (3, 3), 2, 1).unwrap().data.as_ref(), &frame.rgba[72..]);
+    }
+
+    #[test]
+    fn frame_copy_rejects_empty_overflow_and_truncated_frames() {
+        let mut frame = Frame { width: 3, height: 2, rgba: vec![255; 24], capture_ms: 0.0 };
+        for (x, y, w, h) in [
+            (0, 0, 0, 2), (0, 0, 3, 0), (1, 0, 3, 1), (0, 1, 1, 2), (2, 0, u32::MAX, 1), (0, 1, 1, u32::MAX),
+        ] {
+            assert!(frame_crop(&frame, (x, y), w, h).is_err());
+        }
+        frame.rgba.pop();
+        assert!(frame_crop(&frame, (0, 0), 3, 2).is_err());
+    }
+
+    #[test]
     fn bad_png_is_an_error() {
         assert!(decode_png(b"not a png").is_err());
+    }
+
+    /// Isolates preparing PNG + DIBV5 on the same synthetic frame and encoder. No clipboard access,
+    /// webview IPC or simulated timings. Run only this test with --release -- --ignored --nocapture.
+    #[test]
+    #[ignore = "manual 4K CPU benchmark"]
+    fn frame_copy_prepare_4k() {
+        let (w, h) = (3840, 2160);
+        let rgba = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [((x / 20) ^ (y / 24)) as u8, (x / 8) as u8, (y / 9) as u8, 255]
+            })
+            .collect();
+        let frame = Frame { width: w, height: h, rgba, capture_ms: 0.0 };
+        let run = |decode: bool| {
+            let start = std::time::Instant::now();
+            let image = frame_crop(&frame, (0, 0), w, h).unwrap();
+            let png = encode_frame_png(&image).unwrap();
+            let mut dib = vec![0; dibv5_size(w, h).unwrap()];
+            if decode {
+                write_dibv5(&decode_png(&png).unwrap(), &mut dib);
+            } else {
+                write_dibv5(&image, &mut dib);
+            }
+            std::hint::black_box((&png, &dib));
+            start.elapsed().as_secs_f64() * 1000.0
+        };
+        for i in 0..6 {
+            let (via_png, direct) = if i % 2 == 0 {
+                (run(true), run(false))
+            } else {
+                let direct = run(false);
+                (run(true), direct)
+            };
+            println!("4K round {i}: with PNG decode {via_png:.1} ms, direct {direct:.1} ms");
+        }
     }
 
     /// Writes each payload kind to the real clipboard and reads the formats back.

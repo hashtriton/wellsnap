@@ -129,6 +129,27 @@ export interface PreparePayload {
   selectAll?: boolean;
 }
 
+/** Win32 hands an early drag to its own monitor's editor in physical pixels. */
+export interface EarlySelection {
+  captureId: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  endX: number;
+  endY: number;
+}
+
+export interface EarlyShortcut {
+  captureId: number;
+  code: string;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  point?: [number, number] | null;
+  /** Bounds in physical pixels at the instant the native window accepted the key. */
+  expectedCrop: readonly [number, number, number, number] | null;
+}
+
 export interface Mark {
   num: number;
   comment: string;
@@ -311,12 +332,14 @@ export interface SentItem {
 
 export const api = {
   overlayReady: (captureId: number) => invoke<void>("overlay_ready", { captureId }),
-  overlayCancel: () => invoke<void>("overlay_cancel"),
+  overlayCancel: (captureId: number) => invoke<void>("overlay_cancel", { captureId }),
   /** Windows: the part of the overlay that stays on screen; null for all of it (see overlay/live.ts). */
   overlayRegion: (captureId: number, rects: RegionRect[] | null) => invoke<void>("overlay_region", { captureId, rects }),
   /** `image` is the encoded PNG/JPEG; metadata travels in a header to keep the body raw. */
   overlayFinish: (image: Uint8Array, meta: FinishMeta) =>
     invoke<void>("overlay_finish", image, { headers: { "x-meta": encodeURIComponent(JSON.stringify(meta)) } }),
+  /** Windows only. The core crops its own frozen frame for an unannotated copy. */
+  overlayCopyFrame: (meta: FinishMeta) => invoke<void>("overlay_copy_frame", { meta }),
   logMetric: (name: string, value: number) => invoke<void>("log_metric", { name, value }),
 
   getSettings: () => invoke<Settings>("get_settings"),
@@ -403,9 +426,11 @@ export const api = {
 };
 
 export const events = {
+  onEarlySelection: (cb: (s: EarlySelection) => void) => listen<EarlySelection>("overlay:selection", (e) => cb(e.payload)),
+  onEarlyShortcut: (cb: (s: EarlyShortcut) => void) => listen<EarlyShortcut>("overlay:shortcut", (e) => cb(e.payload)),
   onPrepare: (cb: (p: PreparePayload) => void): Promise<UnlistenFn> =>
     listen<PreparePayload>("overlay:prepare", (e) => cb(e.payload)),
-  onOverlayReset: (cb: () => void) => listen("overlay:reset", () => cb()),
+  onOverlayReset: (cb: (id: number) => void) => listen<number>("overlay:reset", (e) => cb(e.payload)),
   onSettingsChanged: (cb: (s: Settings) => void) => listen<Settings>("settings:changed", (e) => cb(e.payload)),
   onSessionChanged: (cb: () => void) => listen("session:changed", () => cb()),
   onHotkeysStatus: (cb: (s: HotkeyStatus) => void) => listen<HotkeyStatus>("hotkeys:status", (e) => cb(e.payload)),

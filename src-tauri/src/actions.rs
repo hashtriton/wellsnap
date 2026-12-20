@@ -4,6 +4,7 @@
 use crate::clipboard;
 use crate::export;
 use crate::i18n::{Lang, tr};
+use crate::overlay::OverlayState;
 use crate::paste::plan::{self, Class, Profile, Shape, Step};
 use crate::paste::target::{self, Detected, Engine, Target};
 use crate::session::{self, Mark, Session};
@@ -113,21 +114,71 @@ enum Finished {
     Pinned,
 }
 
+/// A second finish for the same capture must not start while the first one is still running.
+fn begin_finish(ov: &mut OverlayState, label: &str, capture_id: u64) -> Result<(), String> {
+    if !ov.active || ov.releasing || ov.capture_id != capture_id || ov.finishing {
+        return Err("stale capture".into());
+    }
+    ov.finishing = true;
+    ov.last_monitor = ov.monitors.iter().find(|m| crate::overlay::label_for(m) == label).cloned();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn frame_is_visible(ov: &OverlayState, label: &str, capture_id: u64) -> bool {
+    // Other monitors remain in `shown` after the editor clips the selected monitor and hides the rest.
+    ov.active
+        && !ov.releasing
+        && ov.capture_id == capture_id
+        && ov.shown.contains(label)
+        && ov.live.as_deref().is_none_or(|live| live == label)
+}
+
+#[cfg(windows)]
+struct FrameCopy {
+    frame: std::sync::Arc<crate::capture::Frame>,
+    origin: (u32, u32),
+}
+
+#[cfg(windows)]
+fn claim_frame(ov: &mut OverlayState, label: &str, meta: &FinishMeta) -> Result<FrameCopy, String> {
+    // A blur may have no marks at all. Any tool, even one this version does not know, needs the editor's raster.
+    if meta.action != FinishAction::Copy || meta.format != "png" || !meta.tools.is_empty() || !meta.marks.is_empty() {
+        return Err("expected an unannotated PNG copy".into());
+    }
+    if !frame_is_visible(ov, label, meta.capture_id) {
+        return Err("stale capture".into());
+    }
+    let frame = ov.frames.get(label).cloned().ok_or("missing frame")?;
+    let Some((x, y)) = meta.origin.filter(|&(x, y)| x >= 0 && y >= 0) else {
+        return Err("invalid selection origin".into());
+    };
+    begin_finish(ov, label, meta.capture_id)?;
+    Ok(FrameCopy { frame, origin: (x as u32, y as u32) })
+}
+
+/// Copy the frozen frame belonging to the invoking overlay. Never recapture the live desktop.
+#[cfg(windows)]
+pub fn copy_frame(app: &AppHandle, label: &str, meta: FinishMeta) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let FrameCopy { frame, origin } = claim_frame(&mut state.overlay.lock().unwrap(), label, &meta)?;
+    let result = clipboard::copy_frame(&frame, origin, meta.width, meta.height, || {
+        // A window can be destroyed while encoding or waiting for the clipboard.
+        let ov = state.overlay.lock().unwrap();
+        ov.finishing && frame_is_visible(&ov, label, meta.capture_id)
+    })
+    .map(|()| Finished::Copied(None))
+    .map_err(|e| e.to_string());
+    drop(frame);
+    complete_finish(app, &meta, &[], result)
+}
+
 /// Runs the action while the overlay stays open, so a failed copy, save or add keeps the annotated snapshot:
 /// the overlay is hidden only on success. On failure the overlay shows its own per-action headline and the
 /// returned reason under it.
 pub fn finish(app: &AppHandle, label: &str, meta: FinishMeta, image: Vec<u8>) -> Result<(), String> {
     let state = app.state::<AppState>();
-    {
-        let mut ov = state.overlay.lock().unwrap();
-        // `finishing` turns away a second call for the same capture while the first one is running.
-        if !ov.active || ov.capture_id != meta.capture_id || ov.finishing {
-            return Err("stale capture".into());
-        }
-        ov.finishing = true;
-        ov.last_monitor = ov.monitors.iter().find(|m| crate::overlay::label_for(m) == label).cloned();
-    }
-    let lang = state.lang();
+    begin_finish(&mut state.overlay.lock().unwrap(), label, meta.capture_id)?;
     let marks = session::clean_marks(meta.marks.clone());
 
     let result = match meta.action {
@@ -150,6 +201,17 @@ pub fn finish(app: &AppHandle, label: &str, meta: FinishMeta, image: Vec<u8>) ->
             })
         }
     };
+    complete_finish(app, &meta, &marks, result)
+}
+
+fn complete_finish(
+    app: &AppHandle,
+    meta: &FinishMeta,
+    marks: &[Mark],
+    result: Result<Finished, String>,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let lang = state.lang();
     let finished = match result {
         Ok(finished) => finished,
         Err(err) => {
@@ -162,7 +224,7 @@ pub fn finish(app: &AppHandle, label: &str, meta: FinishMeta, image: Vec<u8>) ->
             return Err(err);
         }
     };
-    crate::telemetry::finished(&meta, &marks);
+    crate::telemetry::finished(meta, marks);
 
     // Cancel ignores a running finish, but a destroyed overlay still ends the capture; then a new capture may
     // already be on screen and must not be hidden or have its letter taken.
@@ -1394,6 +1456,54 @@ mod tests {
             r#"{"captureId":4,"action":"copy","width":10,"height":20,"letter":null,"format":"png","hint":"upload"}"#
         )
         .is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_copy_only_claims_the_visible_overlay_for_a_plain_png() {
+        let label = "overlay-1";
+        let mut ov = OverlayState::default();
+        ov.capture_id = 4;
+        ov.active = true;
+        let frame = std::sync::Arc::new(crate::capture::Frame {
+            width: 4,
+            height: 3,
+            rgba: vec![255; 4 * 3 * 4],
+            capture_ms: 0.0,
+        });
+        ov.frames.insert(label.into(), frame.clone());
+        let meta: FinishMeta = serde_json::from_str(
+            r#"{"captureId":4,"action":"copy","width":3,"height":1,"origin":[1,2],"format":"png","tools":{},"marks":[]}"#,
+        )
+        .unwrap();
+        assert!(claim_frame(&mut ov, label, &meta).is_err(), "not yet shown");
+        ov.shown.insert(label.into());
+        assert!(claim_frame(&mut ov, "overlay-0", &meta).is_err(), "wrong caller window");
+        ov.live = Some("overlay-0".into());
+        assert!(claim_frame(&mut ov, label, &meta).is_err(), "another monitor was selected");
+        ov.live = None;
+        let mut masked = meta.clone();
+        masked.tools.insert("blur".into(), 1);
+        assert!(claim_frame(&mut ov, label, &masked).is_err(), "blur has no marks");
+        for invalid in [
+            FinishMeta { capture_id: 3, ..meta.clone() },
+            FinishMeta { marks: vec![Mark { num: 1, comment: String::new() }], ..meta.clone() },
+            FinishMeta { action: FinishAction::CopyAll, ..meta.clone() },
+            FinishMeta { format: "jpg".into(), ..meta.clone() },
+            FinishMeta { origin: None, ..meta.clone() },
+            FinishMeta { origin: Some((-1, 0)), ..meta.clone() },
+        ] {
+            assert!(claim_frame(&mut ov, label, &invalid).is_err());
+        }
+        assert!(!ov.finishing);
+        let source = claim_frame(&mut ov, label, &meta).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&frame, &source.frame));
+        assert_eq!(source.origin, (1, 2));
+        assert!(claim_frame(&mut ov, label, &meta).is_err(), "already finishing");
+        assert!(frame_is_visible(&ov, label, 4));
+        assert!(!frame_is_visible(&ov, label, 5));
+        ov.active = false;
+        assert!(!frame_is_visible(&ov, label, 4));
     }
 
     #[test]

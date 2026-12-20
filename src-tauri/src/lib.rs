@@ -34,11 +34,43 @@ use state::AppState;
 use tauri::{Manager, RunEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
+/// The test profile must not claim global keys or open system settings of the installed app.
+pub(crate) fn isolated_capture() -> bool {
+    #[cfg(all(windows, feature = "bench", not(feature = "telemetry")))]
+    return overlay::bench::enabled();
+    #[cfg(not(all(windows, feature = "bench", not(feature = "telemetry"))))]
+    false
+}
+
 pub fn run() {
+    // Never let an incorrectly built preview fall through to the regular login and update setup.
+    if cfg!(all(feature = "capture-preview", any(not(windows), feature = "telemetry"))) {
+        eprintln!("Build capture-preview on Windows without telemetry");
+        return;
+    }
     let _telemetry = telemetry::early_init();
+    let context = tauri::generate_context!();
+    #[cfg(all(windows, feature = "bench", not(feature = "telemetry")))]
+    let context = {
+        let mut context = context;
+        if overlay::bench::preview() {
+            context.config_mut().identifier.push_str(".capturepreview");
+        } else if overlay::bench::enabled() {
+            context.config_mut().identifier.push_str(".capturebench");
+        }
+        context
+    };
     let builder = tauri::Builder::default()
         // Must be the first plugin: a second launch focuses the running instance instead.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            #[cfg(all(windows, feature = "bench", not(feature = "telemetry")))]
+            if overlay::bench::preview() {
+                overlay::begin_capture(app);
+                return;
+            }
+            if isolated_capture() {
+                return;
+            }
             windows_ui::open_settings(app, None);
         }))
         .plugin(
@@ -90,6 +122,14 @@ pub fn run() {
             let paste_root = app.path().app_cache_dir()?.join("paste");
             app.manage(AppState::new(settings::settings_path(&config_dir), paste_root.clone()));
             session::cleanup_old(&paste_root, None, session::MAX_FOLDER_AGE);
+            actions::start_cache_cleanup(&handle);
+            // Dedicated profile, no install side effects, global keys, updates or onboarding.
+            #[cfg(all(windows, feature = "bench", not(feature = "telemetry")))]
+            if overlay::bench::enabled() {
+                handle.state::<AppState>().hotkeys_suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+                overlay::bench::start(&handle);
+                return Ok(());
+            }
 
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -99,11 +139,12 @@ pub fn run() {
             conflicts::start_startup_check(&handle);
             let monitors = capture::monitors(&handle);
             overlay::ensure_windows(&handle, &monitors);
+            #[cfg(windows)]
+            capture::dxgi::prewarm(&monitors);
             // After the windows exist: the shareable-content query must list WellSnap to exclude its windows.
             #[cfg(target_os = "macos")]
             std::thread::spawn(capture::prewarm);
             overlay::start_idle_release(&handle);
-            actions::start_cache_cleanup(&handle);
 
             let state = handle.state::<AppState>();
             // Before onboarding shows the switches and telemetry::start reads them.
@@ -132,6 +173,7 @@ pub fn run() {
             commands::overlay_cancel,
             commands::overlay_region,
             commands::overlay_finish,
+            commands::overlay_copy_frame,
             commands::log_metric,
             commands::get_settings,
             commands::update_settings,
@@ -187,7 +229,7 @@ pub fn run() {
             commands::crash_prompt_answer,
             commands::telemetry_reset_ids,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building WellSnap")
         .run(|_app, event| match event {
             // A tray app keeps running when its last window closes; only an explicit exit code quits.

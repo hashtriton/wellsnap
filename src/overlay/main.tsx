@@ -16,8 +16,16 @@ canvas.className = "stage";
 document.body.insertBefore(canvas, root);
 
 const editor = new Editor(canvas);
-listenForFrames((payload, rgba) => editor.onFrame(payload, rgba));
-events.onOverlayReset(() => editor.reset());
+const receive = () => listenForFrames((payload, rgba) => editor.onFrame(payload, rgba));
+if (editor.getView().mac) receive();
+else {
+  // The core can hand an already finished drag to us as soon as the first frame is acknowledged.
+  void Promise.all([
+    events.onEarlySelection((s) => editor.adoptSelection(s)),
+    events.onEarlyShortcut((s) => editor.adoptShortcut(s)),
+  ]).then(receive, receive);
+}
+events.onOverlayReset((id) => editor.reset(id));
 events.onSettingsChanged((s) => editor.applySettings(s));
 api
   .getSettings()

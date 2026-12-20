@@ -16,6 +16,9 @@ const STRIP_MAX_VISIBLE: f64 = 6.0;
 static STRIP_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn open_settings(app: &AppHandle, tab: Option<&str>) {
+    if crate::isolated_capture() {
+        return;
+    }
     if let Some(win) = app.get_webview_window("settings") {
         if let Some(tab) = tab {
             let _ = app.emit_to("settings", "settings:tab", tab);

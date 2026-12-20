@@ -90,6 +90,20 @@ describe("matchKey", () => {
     expect(matchKey(key("", {}, "r"), false)).toBe("tool.rect");
   });
 
+  it("keeps Windows area and clipboard shortcuts when WebView2 omits the physical key", () => {
+    for (const code of ["", "Unidentified"]) {
+      expect(matchKey(key(code, { ctrlKey: true }, "ф"), false)).toBe("selectAll");
+      expect(matchKey(key(code, { ctrlKey: true }, "с"), false)).toBe("copy");
+      expect(matchKey(key(code, { ctrlKey: true }, "Я"), false)).toBe("undo");
+      expect(matchKey(key(code, { ctrlKey: true }, "z"), false)).toBe("undo");
+      expect(matchKey(key(code, {}, "и"), false)).toBe("tool.blur");
+    }
+    expect(matchKey(key("KeyZ", { ctrlKey: true }, "с"), false)).toBe("undo");
+    expect(matchKey(key("", { metaKey: true }, "с"), true)).toBeNull();
+    expect(matchKey(key("", { ctrlKey: true }, "Unidentified"), false)).toBeNull();
+    expect(matchKey(key("", { ctrlKey: true }, ""), false)).toBeNull();
+  });
+
   it("has no ambiguous chords", () => {
     const seen = new Set<string>();
     for (const b of KEYMAP) {
@@ -206,6 +220,8 @@ describe("inputKeyAction", () => {
   });
 
   it("copies the snapshot on Ctrl+C only when no text is selected in the field", () => {
+    expect(inputKeyAction(input("с", "", { ctrlKey: true }), false, true)).toBeNull();
+    expect(inputKeyAction(input("с", "Unidentified", { ctrlKey: true }), false, false)).toBe("copy");
     expect(inputKeyAction(input("c", "KeyC", { ctrlKey: true }), false, false)).toBe("copy");
     expect(inputKeyAction(input("c", "KeyC", { ctrlKey: true }), false, true)).toBeNull();
     expect(inputKeyAction(input("c", "KeyC", { metaKey: true }), true, false)).toBe("copy");

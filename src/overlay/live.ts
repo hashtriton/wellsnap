@@ -55,14 +55,19 @@ export function watchLiveRegion(editor: Editor, root: HTMLElement): void {
   if (editor.getView().mac) return;
   // What the window shows now. The core gives every hidden overlay its whole frame back.
   let sent = "null";
+  let generation: number | null = null;
   let raf = 0;
+  let first = 0;
   const update = () => {
     raf = 0;
+    window.clearTimeout(first);
+    first = 0;
     const view = editor.getView();
     if (view.captureId === null) {
       sent = "null";
       return;
     }
+    if (view.awaitingShow) return;
     const region = liveRegion(view, uiBoxes(root));
     const key = region ? JSON.stringify([view.captureId, region]) : "null";
     if (key === sent) return;
@@ -71,6 +76,21 @@ export function watchLiveRegion(editor: Editor, root: HTMLElement): void {
   };
   const schedule = () => {
     if (!raf) raf = requestAnimationFrame(update);
+    const view = editor.getView();
+    if (generation !== view.captureId) {
+      generation = view.captureId;
+      sent = "null";
+      window.clearTimeout(first);
+      first = 0;
+    }
+    // On a cold Windows capture the first region reveals a hidden WebView. A throttled rAF must
+    // not keep the editor and selector waiting on each other. Read the current view at dispatch.
+    if (!first && sent === "null" && view.settled && !view.awaitingShow) {
+      first = window.setTimeout(() => {
+        cancelAnimationFrame(raf);
+        update();
+      }, 16);
+    }
   };
   editor.subscribe(schedule);
   new MutationObserver(schedule).observe(root, { subtree: true, childList: true, attributes: true });

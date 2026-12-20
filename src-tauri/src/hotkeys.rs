@@ -42,6 +42,9 @@ pub fn suspend(app: &AppHandle) {
 }
 
 pub fn resume(app: &AppHandle) {
+    if crate::isolated_capture() {
+        return;
+    }
     on_main_thread(app, |app| {
         app.state::<AppState>().hotkeys_suspended.store(false, Ordering::SeqCst);
         apply_now(app);

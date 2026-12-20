@@ -33,9 +33,11 @@ pub fn overlay_ready(app: AppHandle, window: WebviewWindow, capture_id: u64) {
 
 /// Ignored while a finish runs: Esc on another monitor must not end the capture under it.
 #[tauri::command]
-pub fn overlay_cancel(app: AppHandle) {
-    let finishing = app.state::<AppState>().overlay.lock().unwrap().finishing;
-    if !finishing {
+pub fn overlay_cancel(app: AppHandle, capture_id: u64) {
+    let state = app.state::<AppState>();
+    let ov = state.overlay.lock().unwrap();
+    if ov.active && !ov.releasing && !ov.finishing && ov.capture_id == capture_id {
+        drop(ov);
         telemetry::count("captures_cancelled");
         crate::overlay::hide_all(&app);
     }
@@ -66,6 +68,23 @@ pub async fn overlay_finish(app: AppHandle, window: WebviewWindow, request: Requ
     let meta_json = urlencoding::decode(meta_header).map_err(|e| e.to_string())?;
     let meta: FinishMeta = serde_json::from_str(&meta_json).map_err(|e| e.to_string())?;
     actions::finish(&app, window.label(), meta, bytes.clone())
+}
+
+/// The editor sends only the crop coordinates when no annotation needs rendering.
+#[tauri::command]
+pub async fn overlay_copy_frame(app: AppHandle, window: WebviewWindow, meta: FinishMeta) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let label = window.label().to_owned();
+        tauri::async_runtime::spawn_blocking(move || actions::copy_frame(&app, &label, meta))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, window, meta);
+        Err("frame copy requires Windows".into())
+    }
 }
 
 #[tauri::command]
@@ -100,6 +119,9 @@ pub fn update_settings(app: AppHandle, patch: serde_json::Value) -> Result<Setti
     let merged: Settings = serde_json::from_value(value).map_err(|e| e.to_string())?;
     // The login item first: if the system refuses, nothing is saved and the switch flips back.
     if merged.autostart != before.autostart {
+        if crate::isolated_capture() {
+            return Err("autostart is disabled in capture preview".into());
+        }
         crate::autostart::apply(&app, merged.autostart)?;
     }
     // Core-owned fields come from the locked value, not from `before`: a finish on another thread may have
@@ -222,7 +244,10 @@ pub struct SetInfo {
 pub fn get_set(app: AppHandle) -> SetInfo {
     let state = app.state::<AppState>();
     let lang = state.lang();
-    let settings = state.settings();
+    let mut settings = state.settings();
+    if crate::isolated_capture() {
+        settings.smart_paste_hotkey.clear();
+    }
     let registered = state.hotkeys.lock().unwrap().smart_paste_registered;
     let ctrl_v_paste = crate::ctrl_v::watching();
     let guard = state.session.lock().unwrap();

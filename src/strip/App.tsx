@@ -195,7 +195,7 @@ export function App() {
                 {t("strip.failed")}
               </p>
             ) : (
-              set && (
+              set?.smartPasteHotkey && (
                 <button
                   type="button"
                   className={`strip-hint${set.smartPasteRegistered ? "" : " strip-hint-off"}`}

@@ -52,6 +52,19 @@ npm run tauri build    # build the installer
 
 A build from source sends no crash reports or statistics: the keys are added only by the release workflow. Rust tests: `cargo test` in `src-tauri`; frontend tests: `npm test`.
 
+### Windows capture preview
+
+After `npm ci`, build the isolated preview from the repository root in PowerShell.
+
+```powershell
+npm run build
+cargo build --manifest-path src-tauri/Cargo.toml --locked --release --features capture-preview,tauri/custom-protocol
+```
+
+The resulting `src-tauri/target/release/wellsnap.exe` uses its own profile. Launch it to start an area capture. Launch it again within 30 seconds of finishing for a warm capture. It exits after 30 seconds with no active capture or visible windows. The preview leaves installed shortcuts, updates and login items alone.
+
+The [Windows capture notes](docs/windows-capture.ru.md) cover the native selector, test procedure, timing boundaries and Windows-only limitations.
+
 ## License
 
 [GNU General Public License v3.0 or later](LICENSE).

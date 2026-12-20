@@ -1,9 +1,9 @@
 // Interaction controller of the overlay: owns the frozen frame, the crop selection, the annotations and
 // their history, renders the canvas on demand (one rAF per change) and publishes a View for the React UI.
 import type { Params } from "../shared/i18n";
-import { api, type CommentPlacement, type FinishAction, type FinishHint, type ImageFormat, type PreparePayload, type Settings } from "../shared/ipc";
+import { api, type CommentPlacement, type EarlySelection, type EarlyShortcut, type FinishAction, type FinishHint, type ImageFormat, type PreparePayload, type Settings } from "../shared/ipc";
 import { annotationHandles, bounds, dragHandle, hitAnnotationHandle, topCallout, topHit, translate, type AnnHandle } from "./annotations";
-import { exportImage, finishMeta } from "./export";
+import { exportCrop, exportImage, finishMeta } from "./export";
 import { drawFrame } from "./frame";
 import {
   clampPt,
@@ -116,6 +116,8 @@ export interface View {
   phase: Phase;
   /** Capture the frame belongs to; null before the first frame and after a reset. */
   captureId: number | null;
+  /** A full-screen region is only valid after the core has shown the window. */
+  awaitingShow: boolean;
   scale: number;
   /** Monitor size in CSS px. */
   screen: Size;
@@ -234,6 +236,9 @@ export class Editor {
 
   private payload: PreparePayload | null = null;
   private gen = 0;
+  private lastReset = -1;
+  private awaitingShow = false;
+  private acceptEarlyKey = false;
   private scale = 1;
   private phase: Phase = "empty";
   private selection: Rect | null = null;
@@ -293,6 +298,8 @@ export class Editor {
     canvas.addEventListener("pointerleave", this.onPointerLeave);
     canvas.addEventListener("dblclick", this.onDoubleClick);
     canvas.addEventListener("wheel", this.onWheel, { passive: false });
+    // A toolbar click can precede a delayed shortcut from the native selector.
+    window.addEventListener("pointerdown", () => { this.acceptEarlyKey = false; }, true);
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("keyup", this.onKeyUp);
     window.addEventListener("contextmenu", (e) => {
@@ -327,6 +334,7 @@ export class Editor {
     return {
       phase: this.phase,
       captureId: p?.captureId ?? null,
+      awaitingShow: this.awaitingShow,
       scale: s,
       screen: p ? { w: p.width / s, h: p.height / s } : { w: window.innerWidth, h: window.innerHeight },
       selection: this.selection && scaleRect(this.selection, 1 / s),
@@ -447,6 +455,7 @@ export class Editor {
 
   /** Paints the frozen frame before any other work; must stay synchronous (shared memory is released after it). */
   onFrame(payload: PreparePayload, rgba: Uint8ClampedArray): void {
+    if (payload.captureId <= this.lastReset) return;
     const t0 = performance.now();
     this.clearState();
     drawFrame(this.base, rgba, payload.width, payload.height);
@@ -472,7 +481,12 @@ export class Editor {
       if (sent || gen !== this.gen) return;
       sent = true;
       window.clearTimeout(fallback);
-      api.overlayReady(payload.captureId).catch(() => {});
+      void api.overlayReady(payload.captureId).then(() => {
+        if (gen === this.gen && this.awaitingShow) {
+          this.awaitingShow = false;
+          this.emit();
+        }
+      }).catch(() => {});
       const readyMs = performance.now() - t0;
       window.setTimeout(() => {
         api.logMetric(`captureMs(${payload.transport})`, payload.captureMs).catch(() => {});
@@ -489,6 +503,8 @@ export class Editor {
 
   private load(payload: PreparePayload): void {
     this.payload = payload;
+    this.awaitingShow = !isMac && !!payload.selectAll;
+    this.acceptEarlyKey = !isMac && !payload.selectAll;
     this.scale = this.computeScale(payload);
     this.phase = "idle";
     this.canvas.style.cursor = "crosshair";
@@ -504,8 +520,54 @@ export class Editor {
     this.emit();
   }
 
+  /** The native selector kept pointer capture until release. The first live region reveals this editor. */
+  adoptSelection(s: EarlySelection): void {
+    const p = this.payload;
+    if (!p || p.captureId !== s.captureId || this.phase !== "idle" || this.drag) return;
+    if (s.w < MIN_SELECTION || s.h < MIN_SELECTION || s.x < 0 || s.y < 0 || s.x + s.w > p.width || s.y + s.h > p.height) return;
+    this.selection = { x: s.x, y: s.y, w: s.w, h: s.h };
+    this.pointer = { x: s.endX, y: s.endY };
+    this.corner = nearestCorner(this.selection, this.pointer);
+    this.phase = "ready";
+    this.touchSizeLabel();
+    this.updateHover(this.pointer);
+    // Hidden WebView2 can throttle animation callbacks. Prepare the real selected pixels before revealing it.
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.render();
+    this.emit();
+  }
+
+  adoptShortcut(s: EarlyShortcut): void {
+    if (this.payload?.captureId !== s.captureId || !this.acceptEarlyKey || this.busy || this.input || this.drag) return;
+    this.acceptEarlyKey = false;
+    // Never replay an export for pixels that were not selected when the key was pressed.
+    if (s.expectedCrop) {
+      const [x, y, w, h] = s.expectedCrop;
+      const area = this.selection;
+      if (!area || area.x !== x || area.y !== y || area.w !== w || area.h !== h || this.history.current.length) return;
+    } else {
+      const idleCommand = s.ctrlKey ? s.code === "KeyA" : s.code === "F1" || (s.code === "KeyC" && s.point);
+      if (this.phase !== "idle" || s.shiftKey || !idleCommand) return;
+    }
+    if (s.point && s.code === "KeyC" && !s.ctrlKey && this.phase === "idle") {
+      this.copyHex({ x: s.point[0], y: s.point[1] });
+      return;
+    }
+    const key = { ...s, key: "", altKey: false, metaKey: false };
+    const cmd = matchKey(key, isMac);
+    if (cmd) this.run(cmd, key.code);
+    else {
+      const habit = matchHabit(key, isMac);
+      if (habit) this.runHabit(habit);
+    }
+  }
+
   /** Drops everything so the next show never flashes a stale frame or state. */
-  reset(): void {
+  reset(captureId?: number): void {
+    if (captureId !== undefined) {
+      this.lastReset = Math.max(this.lastReset, captureId);
+      if (this.payload && this.payload.captureId > captureId) return;
+    }
     this.clearState();
     // A hidden overlay must not keep a full-monitor backing store (tens of MB of GPU memory per monitor);
     // the next frame resizes the canvas again before the window is shown.
@@ -524,6 +586,8 @@ export class Editor {
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.payload = null;
+    this.awaitingShow = false;
+    this.acceptEarlyKey = false;
     this.phase = "empty";
     this.selection = null;
     this.corner = { right: true, bottom: true };
@@ -997,6 +1061,7 @@ export class Editor {
   // ---------------------------------------------------------------- pointer
 
   private onPointerDown = (e: PointerEvent): void => {
+    this.acceptEarlyKey = false;
     this.presses++;
     if (!this.payload || this.phase === "empty" || this.busy || this.drag || e.button !== 0) return;
     e.preventDefault();
@@ -1609,6 +1674,7 @@ export class Editor {
 
   setTool(tool: Tool): void {
     if (this.phase !== "ready" || this.busy) return;
+    this.acceptEarlyKey = false;
     if (this.input) this.closeInput();
     this.tool = tool;
     this.selectedId = null;
@@ -1759,14 +1825,16 @@ export class Editor {
   }
 
   cancel(): void {
-    if (this.busy) return;
-    api.overlayCancel().catch(() => {});
+    if (this.busy || !this.payload) return;
+    api.overlayCancel(this.payload.captureId).catch(() => {});
   }
 
   async finish(action: FinishAction, hint?: FinishHint): Promise<void> {
     const payload = this.payload;
     const crop = this.selection;
     if (this.busy || this.phase !== "ready" || !payload || !crop) return;
+    // A blur in flight is visible but is not in the committed image yet. Never copy or save through it.
+    if (this.liveAnnotation()?.kind === "blur") return;
     if ((action === "addToSet" || action === "copyAll") && payload.setFull) return;
     if (this.input) this.closeInput();
     if (this.drag) this.cancelDrag();
@@ -1785,6 +1853,14 @@ export class Editor {
       const list = this.history.current;
       // A pin has nowhere to put separate text, so its comments are always drawn on it.
       const placement = action === "pin" ? "onImage" : this.settings.commentPlacement;
+      const meta = { captureId: payload.captureId, action, letter, format, placement, annotations: list, crop, scale: this.scale, hint };
+      // Check ALL annotations, including blur, which has no mark. Only an untouched crop can use the original pixels.
+      if (!isMac && action === "copy" && list.length === 0) {
+        const { w: width, h: height } = exportCrop(crop);
+        exported = true;
+        await api.overlayCopyFrame(finishMeta({ ...meta, image: { width, height } }));
+        return;
+      }
       this.ensurePixels();
       const result = await exportImage({
         frame: this.base,
@@ -1797,10 +1873,7 @@ export class Editor {
       });
       if (gen !== this.gen) return;
       exported = true;
-      await api.overlayFinish(
-        result.bytes,
-        finishMeta({ captureId: payload.captureId, action, letter, format, placement, annotations: list, crop, image: result, scale: this.scale, hint }),
-      );
+      await api.overlayFinish(result.bytes, finishMeta({ ...meta, image: result }));
     } catch (err) {
       // On success the core hides and resets the overlay. On failure it leaves it open with the selection,
       // the annotations and the frame intact, so the user can retry or pick another action.
@@ -1817,6 +1890,7 @@ export class Editor {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (!this.payload || this.phase === "empty") return;
+    this.acceptEarlyKey = false;
     const target = e.target as HTMLElement | null;
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable) {
       if (isBrowserKey(e)) e.preventDefault();

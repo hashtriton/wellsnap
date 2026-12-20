@@ -122,9 +122,9 @@ impl Inner {
     }
 
     /// Frees the slot of a request older than `timeout`. True when one was dropped.
-    fn expire(&mut self, timeout: Duration) -> bool {
+    fn expire_at(&mut self, now: Instant, timeout: Duration) -> bool {
         let id = match &self.inflight {
-            Some(job) if job.sent_at.elapsed() >= timeout => job.request.request_id,
+            Some(job) if now.saturating_duration_since(job.sent_at) >= timeout => job.request.request_id,
             _ => return false,
         };
         log::warn!("sheet request {id} timed out");
@@ -208,13 +208,16 @@ impl SheetJobs {
             if let Some(sheet) = inner.cached(&key) {
                 return Ok(sheet);
             }
-            if inner.expire(timeout) {
+            // Compare both deadlines at the same instant. A context switch after checking the
+            // older job must not make a new caller give up a slot that has already expired.
+            let now = Instant::now();
+            if inner.expire_at(now, timeout) {
                 self.changed.notify_all();
             }
             match &inner.inflight {
                 Some(job) if job.key == key => break job.request.request_id,
                 Some(job) => {
-                    if Instant::now() >= slot_deadline {
+                    if now >= slot_deadline {
                         return Err("another picture is still being built".into());
                     }
                     // Woken when it ends, or at its expiry when the strip never answers.
@@ -238,8 +241,9 @@ impl SheetJobs {
             else {
                 return Err("the picture request was dropped".into());
             };
-            if sent_at.elapsed() >= timeout {
-                inner.expire(timeout);
+            let now = Instant::now();
+            if now.saturating_duration_since(sent_at) >= timeout {
+                inner.expire_at(now, timeout);
                 self.changed.notify_all();
                 continue;
             }
@@ -254,7 +258,7 @@ impl SheetJobs {
         if let Some((key, _)) = wanted.first() {
             inner.forget_other_sessions(&key.session_id);
         }
-        if inner.expire(timeout) {
+        if inner.expire_at(Instant::now(), timeout) {
             self.changed.notify_all();
         }
         let mut missing = wanted
@@ -303,7 +307,7 @@ impl SheetJobs {
 
     fn pending(&self, timeout: Duration) -> Option<SheetRequest> {
         let mut inner = self.lock();
-        if inner.expire(timeout) {
+        if inner.expire_at(Instant::now(), timeout) {
             self.changed.notify_all();
         }
         inner.inflight.as_ref().map(|j| j.request.clone())
@@ -804,6 +808,18 @@ mod tests {
         assert_eq!(*joined.join().unwrap().unwrap().png, b"a");
         assert!(joined_sent.try_recv().is_err(), "joined without a request of its own");
         assert_eq!(*other.join().unwrap().unwrap().png, b"ab");
+    }
+
+    #[test]
+    fn prewarm_releases_the_slot_at_the_exact_deadline() {
+        let jobs = SheetJobs::default();
+        jobs.prewarm(vec![(key("s1", "A"), vec![])], SHEET_TIMEOUT, |_| ());
+        let mut inner = jobs.lock();
+        let deadline = inner.inflight.as_ref().unwrap().sent_at + SHORT;
+        assert!(!inner.expire_at(deadline - Duration::from_nanos(1), SHORT));
+        assert!(inner.expire_at(deadline, SHORT));
+        assert!(inner.inflight.is_none());
+        assert!(!inner.expire_at(deadline, SHORT));
     }
 
     #[test]

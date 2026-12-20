@@ -12,6 +12,9 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use windows::copy_frame;
+
 use std::path::PathBuf;
 
 #[derive(Debug, Default, Clone)]

@@ -42,9 +42,6 @@ const DESTROY_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 static WINDOW_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(target_os = "macos")]
-static SCREEN_SETTINGS_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 #[derive(Default)]
 pub struct OverlayState {
     /// Monitors the current overlay windows were built for.
@@ -272,7 +269,7 @@ fn run_capture(app: &AppHandle, capture_id: u64, notice_hidden: bool, mode: Capt
             }
             ov.active = false;
         }
-        crate::windows_ui::open_onboarding(app);
+        crate::windows_ui::open_onboarding(app, crate::windows_ui::OnboardingPage::ScreenAccess);
         return;
     }
     if notice_hidden {
@@ -409,22 +406,22 @@ fn report_capture_failure(app: &AppHandle, capture_id: u64, denied: bool) {
         return;
     }
     hide_all(app);
-    let lang = state.lang();
     if denied {
-        crate::telemetry::count("capture_permission_denied");
-        let hint = crate::i18n::tr(lang, "toast.screenPermissionHint");
-        crate::notice::toast_error(app, crate::i18n::tr(lang, "toast.screenPermissionOff"), Some(hint));
-        // Once per run: repeated hotkey presses must not keep pulling System Settings to the front.
-        #[cfg(target_os = "macos")]
-        if !SCREEN_SETTINGS_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
-            && let Err(err) = crate::macos::open_privacy_settings("screen")
-        {
-            log::error!("could not open the Screen Recording settings: {err}");
-        }
+        report_capture_declined(app);
     } else {
         crate::telemetry::count("capture_failed");
-        crate::notice::toast_error(app, crate::i18n::tr(lang, "toast.captureFailed"), None);
+        let message = crate::i18n::tr(state.lang(), "toast.captureFailed");
+        crate::notice::toast_error(app, message, None);
     }
+}
+
+fn report_capture_declined(app: &AppHandle) {
+    crate::telemetry::count("capture_permission_denied");
+    let lang = app.state::<AppState>().lang();
+    let hint = crate::i18n::tr(lang, "toast.screenPermissionHint");
+    let message = crate::i18n::tr(lang, "toast.screenPermissionOff");
+    crate::notice::toast_error(app, message, Some(hint));
+    crate::windows_ui::open_onboarding(app, crate::windows_ui::OnboardingPage::CaptureDeclined);
 }
 
 /// One full screen save at a time, so a held key does not write a file per auto-repeat.
@@ -464,11 +461,7 @@ pub fn save_full_screen(app: &AppHandle) {
             }
             // Screen permission was requested; onboarding explains it.
             Ok(None) => {}
-            Err(FullScreenError::PermissionDenied) => {
-                crate::telemetry::count("capture_permission_denied");
-                let hint = crate::i18n::tr(lang, "toast.screenPermissionHint");
-                crate::notice::toast_error(&app, crate::i18n::tr(lang, "toast.screenPermissionOff"), Some(hint));
-            }
+            Err(FullScreenError::PermissionDenied) => report_capture_declined(&app),
             Err(FullScreenError::Capture(err)) => {
                 log::error!("full screen capture failed: {err}");
                 crate::telemetry::count("capture_failed");
@@ -493,7 +486,7 @@ fn save_full_screen_now(app: &AppHandle, notice_hidden: bool) -> Result<Option<s
     if !capture::has_permission() {
         crate::telemetry::count("capture_permission_denied");
         capture::request_permission();
-        crate::windows_ui::open_onboarding(app);
+        crate::windows_ui::open_onboarding(app, crate::windows_ui::OnboardingPage::ScreenAccess);
         return Ok(None);
     }
     if notice_hidden {

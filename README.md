@@ -52,6 +52,15 @@ npm run tauri build    # build the installer
 
 A build from source sends no crash reports or statistics: the keys are added only by the release workflow. Rust tests: `cargo test` in `src-tauri`; frontend tests: `npm test`.
 
+### Testing the first screenshot on macOS
+
+Use a test account on a Mac with no prior Screen Recording grant for this build. Try the steps in both English and Russian.
+
+1. Press the capture shortcut (default ⇧⌘2) on the welcome screen and decline access. The setup page should still show the privacy choices first in a build with telemetry. Choose Next to see the screen access instructions.
+2. Try the shortcut again with the window open, then after closing it. The app should show how to open System Settings and offer a way to finish later. Saving the full screen from the menu bar should offer the same help.
+3. Give WellSnap Screen Recording access, leaving Accessibility off. Return to the app, or restart it if macOS asks. No screenshot should be taken automatically. If macOS declined the capture after an earlier positive permission check, use Check access after reviewing the settings.
+4. Take a screenshot, select a region, press Return with the default copy action, then paste into a document with ⌘V. Verify that the clipboard contains the selected region.
+
 ### Windows capture preview
 
 After `npm ci`, build the isolated preview from the repository root in PowerShell.

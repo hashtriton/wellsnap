@@ -437,6 +437,7 @@ export const events = {
   onNotice: (cb: (p: NoticePayload) => void) => listen<NoticePayload>("notice:show", (e) => cb(e.payload)),
   onNoticeHide: (cb: () => void) => listen("notice:hide", () => cb()),
   onSettingsTab: (cb: (tab: string) => void) => listen<string>("settings:tab", (e) => cb(e.payload)),
+  onScreenAccessNeeded: (cb: (declined: boolean) => void) => listen<boolean>("onboarding:screen-access", (e) => cb(e.payload)),
   onUpdateStatus: (cb: (s: UpdateStatus) => void) => listen<UpdateStatus>("update:status", (e) => cb(e.payload)),
   onSheetRequest: (cb: (r: SheetRequest) => void) => listen<SheetRequest>("sheet:request", (e) => cb(e.payload)),
 };

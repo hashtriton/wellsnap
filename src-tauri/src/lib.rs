@@ -155,7 +155,7 @@ pub fn run() {
             updates::start(&handle);
             telemetry::start(&handle);
             if !settings.onboarding_done {
-                windows_ui::open_onboarding(&handle);
+                windows_ui::open_onboarding(&handle, windows_ui::OnboardingPage::Welcome);
             }
             #[cfg(windows)]
             if wants_print_screen(&settings) {

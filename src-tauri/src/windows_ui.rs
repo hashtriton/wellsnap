@@ -56,27 +56,62 @@ fn bring_to_front(win: &tauri::WebviewWindow) {
     let _ = win.set_focus();
 }
 
-pub fn open_onboarding(app: &AppHandle) {
+pub enum OnboardingPage {
+    Welcome,
+    ScreenAccess,
+    // ScreenCaptureKit can decline a screenshot even after a successful preflight.
+    CaptureDeclined,
+}
+
+impl OnboardingPage {
+    fn url(&self) -> &'static str {
+        match self {
+            Self::Welcome => "onboarding.html",
+            Self::ScreenAccess => "onboarding.html#screen",
+            Self::CaptureDeclined => "onboarding.html#screen-declined",
+        }
+    }
+}
+
+pub fn open_onboarding(app: &AppHandle, page: OnboardingPage) {
     let app = app.clone();
     std::thread::spawn(move || {
         if let Some(win) = app.get_webview_window("onboarding") {
+            if !matches!(page, OnboardingPage::Welcome) {
+                let declined = matches!(page, OnboardingPage::CaptureDeclined);
+                let _ = app.emit_to("onboarding", "onboarding:screen-access", declined);
+            }
+            let _ = win.unminimize();
             let _ = win.show();
             let _ = win.set_focus();
-            return;
+        } else {
+            // A newly created webview cannot receive the event until its listeners have mounted.
+            let url = WebviewUrl::App(page.url().into());
+            let built = WebviewWindowBuilder::new(&app, "onboarding", url)
+                .title("WellSnap")
+                .on_document_title_changed(follow_title)
+                .theme(window_theme(app.state::<AppState>().settings().theme))
+                .inner_size(640.0, 520.0)
+                .resizable(false)
+                .center()
+                .focused(true)
+                .build();
+            match built {
+                Ok(win) => bring_to_front(&win),
+                Err(err) => log::error!("could not open onboarding: {err}"),
+            }
         }
-        let built = WebviewWindowBuilder::new(&app, "onboarding", WebviewUrl::App("onboarding.html".into()))
-            .title("WellSnap")
-            .on_document_title_changed(follow_title)
-            .theme(window_theme(app.state::<AppState>().settings().theme))
-            .inner_size(640.0, 520.0)
-            .resizable(false)
-            .center()
-            .focused(true)
-            .build();
-        match built {
-            // Also opened from a capture hotkey when screen permission is missing, with another app in front.
-            Ok(win) => bring_to_front(&win),
-            Err(err) => log::error!("could not open onboarding: {err}"),
+        // Keep the existing once-per-run settings shortcut on a late denial. Show
+        // onboarding first so it does not steal focus from System Settings.
+        #[cfg(target_os = "macos")]
+        if matches!(page, OnboardingPage::CaptureDeclined) {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static OPENED: AtomicBool = AtomicBool::new(false);
+            if !OPENED.swap(true, Ordering::Relaxed)
+                && let Err(err) = crate::macos::open_privacy_settings("screen")
+            {
+                log::error!("could not open the Screen Recording settings: {err}");
+            }
         }
     });
 }
@@ -210,6 +245,16 @@ fn right_middle([mx, my, mw, mh]: [f64; 4], (w, h): (f64, f64), scale: f64) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_capture_opens_the_access_step_instead_of_welcome() {
+        assert_eq!(OnboardingPage::Welcome.url(), "onboarding.html");
+        assert_eq!(OnboardingPage::ScreenAccess.url(), "onboarding.html#screen");
+        assert_eq!(
+            OnboardingPage::CaptureDeclined.url(),
+            "onboarding.html#screen-declined"
+        );
+    }
 
     #[test]
     fn strip_docks_right_in_physical_pixels() {

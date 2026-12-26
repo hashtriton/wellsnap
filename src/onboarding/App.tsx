@@ -1,8 +1,8 @@
 // First-run onboarding: three short steps, Esc closes on any of them.
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { AppMark } from "../assets/AppMark";
 import { useI18n, type TFunction } from "../shared/i18n";
-import { api, type AppInfo, type CrashMode, type HotkeyStatus, type Platform, type Settings } from "../shared/ipc";
+import { api, events, type AppInfo, type CrashMode, type HotkeyStatus, type Platform, type Settings } from "../shared/ipc";
 import { useThemeSync } from "../shared/theme";
 import { ConflictCard, useConflicts } from "../shared/ui/ConflictCard";
 import { alternativeKey, blockedText, captureAdvice } from "../shared/ui/conflicts";
@@ -17,10 +17,15 @@ const STEPS = 3;
 export function App() {
   useThemeSync();
   const { t } = useI18n();
-  const { settings, update } = useSettings();
-  const { info, refresh } = useAppInfo();
+  const { settings, update, retry } = useSettings();
+  const { info, refresh, recheckScreen } = useAppInfo();
   const platform = info?.platform ?? guessPlatform(navigator.userAgent);
-  const [step, setStep] = useState(0);
+  const accessHash = platform === "macos" ? window.location.hash : "";
+  const [declined, setDeclined] = useState(accessHash === "#screen-declined");
+  const [requested, setRequested] = useState(declined || accessHash === "#screen");
+  const [page, setPage] = useState<number | "recovery">(requested ? "recovery" : 0);
+  // A shortcut can be pressed on the welcome page before the privacy choices have loaded.
+  const step = page === "recovery" ? (settings?.onboardingDone ? 2 : 1) : page;
   const finished = useRef(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const hotkey = settings?.captureHotkey ?? defaultHotkeys(platform).capture;
@@ -50,10 +55,40 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [finish]);
 
-  const go = (next: number) => {
-    setStep(next);
+  const go = useCallback((next: number | "recovery") => {
+    setPage((prev) => next === "recovery" && prev === 2 ? prev : next);
     requestAnimationFrame(() => headingRef.current?.focus());
-  };
+  }, []);
+
+  useEffect(() => {
+    if (platform !== "macos") return;
+    const unlisten = events.onScreenAccessNeeded((lateDenial) => {
+      setRequested(true);
+      setDeclined(lateDenial);
+      recheckScreen();
+      go("recovery");
+    });
+    return () => { unlisten.then((f) => f()); };
+  }, [go, platform, recheckScreen]);
+
+  // Keep the privacy switches first on the setup page. A failed shortcut or a skipped
+  // permission should lead straight to screen access, without requiring Accessibility.
+  const waitingForSetup = step === 1 && platform === "macos" && (!settings || !info);
+  const needsAccess = step === 2 && platform === "macos" && (declined || !info?.screenPermission);
+  const screenCard = platform === "macos" && (
+    <ScreenAccess
+      t={t}
+      info={info}
+      hotkey={formatAccelerator(hotkey, platform)}
+      requested={requested}
+      declined={declined}
+      onRequest={() => setRequested(true)}
+      check={() => {
+        setDeclined(false);
+        recheckScreen();
+      }}
+    />
+  );
 
   return (
     <div className="onb">
@@ -66,12 +101,33 @@ export function App() {
         <span className="onb-progress">{t("onboarding.progress", { step: step + 1, total: STEPS })}</span>
       </header>
 
-      <main className="onb-body" key={step}>
+      <main className="onb-body" key={needsAccess ? "access" : step}>
         {step === 0 && <Welcome t={t} platform={platform} hotkey={hotkey} headingRef={headingRef} />}
-        {step === 1 && (
-          <Setup t={t} platform={platform} settings={settings} update={update} info={info} refresh={refresh} headingRef={headingRef} />
+        {waitingForSetup && (
+          <section className="onb-setup">
+            <h1 ref={headingRef} tabIndex={-1}>{t("onboarding.setup.title")}</h1>
+            <p className="onb-lead" role="status">{t("onboarding.setup.waiting")}</p>
+            <div className="onb-stack">
+              <Button icon="refresh" onClick={() => {
+                if (!settings) retry();
+                if (!info) refresh();
+              }}>{t("common.actions.retry")}</Button>
+            </div>
+          </section>
         )}
-        {step === 2 && <TryIt t={t} platform={platform} hotkey={hotkey} status={info?.hotkeys} headingRef={headingRef} />}
+        {step === 1 && !waitingForSetup && (
+          <Setup
+            t={t} platform={platform} settings={settings} update={update} info={info}
+            refresh={refresh} headingRef={headingRef} screenCard={screenCard}
+          />
+        )}
+        {needsAccess && (
+          <section className="onb-setup">
+            <h1 ref={headingRef} tabIndex={-1}>{t("onboarding.tryIt.accessTitle")}</h1>
+            <div className="onb-stack">{screenCard}</div>
+          </section>
+        )}
+        {step === 2 && !needsAccess && <TryIt t={t} platform={platform} hotkey={hotkey} status={info?.hotkeys} headingRef={headingRef} />}
       </main>
 
       <footer className="onb-foot">
@@ -83,9 +139,11 @@ export function App() {
             </Button>
           )}
           {step < STEPS - 1 ? (
-            <Button variant="primary" onClick={() => go(step + 1)}>
+            <Button variant="primary" disabled={waitingForSetup} onClick={() => go(step + 1)}>
               {t("onboarding.next")}
             </Button>
+          ) : needsAccess ? (
+            <Button onClick={finish}>{t("onboarding.tryIt.later")}</Button>
           ) : (
             <Button variant="primary" icon="check" onClick={finish}>
               {t("onboarding.finish")}
@@ -142,6 +200,7 @@ function Setup({
   info,
   refresh,
   headingRef,
+  screenCard,
 }: {
   t: TFunction;
   platform: Platform;
@@ -150,6 +209,7 @@ function Setup({
   info: AppInfo | null;
   refresh: () => void;
   headingRef: HeadingRef;
+  screenCard: ReactNode;
 }) {
   const mac = platform === "macos";
   return (
@@ -160,7 +220,7 @@ function Setup({
       <p className="onb-lead">{t("onboarding.setup.lead")}</p>
       <div className="onb-stack">
         {settings && info?.telemetry && <TelemetryCard t={t} settings={settings} update={update} />}
-        {mac ? <MacPermissions t={t} info={info} refresh={refresh} /> : <PrintScreenCard t={t} />}
+        {mac ? <>{screenCard}<AccessibilityCard t={t} info={info} /></> : <PrintScreenCard t={t} />}
         {!mac && <SetupConflicts t={t} platform={platform} settings={settings} status={info?.hotkeys} update={update} refresh={refresh} />}
         {settings && (
           <div className="card onb-row-card">
@@ -294,70 +354,107 @@ function TelemetryCard({
   );
 }
 
-function MacPermissions({ t, info, refresh }: { t: TFunction; info: AppInfo | null; refresh: () => void }) {
+function ScreenAccess({
+  t,
+  info,
+  hotkey,
+  requested,
+  declined,
+  onRequest,
+  check,
+}: {
+  t: TFunction;
+  info: AppInfo | null;
+  hotkey: string;
+  requested: boolean;
+  declined: boolean;
+  onRequest: () => void;
+  check: () => void;
+}) {
   const [asking, setAsking] = useState(false);
-  const granted = info?.screenPermission ?? false;
+  const [settingsFailed, setSettingsFailed] = useState(false);
+  const [restartFailed, setRestartFailed] = useState(false);
   const allow = async () => {
     setAsking(true);
     try {
       await api.requestScreenPermission();
     } catch {
-      // The system prompt or System Settings is the source of truth; the status below is re-read.
+      // The manual settings path remains available if macOS cannot show a prompt.
     } finally {
+      onRequest();
       setAsking(false);
-      refresh();
+      check();
     }
   };
-  const openPane = (kind: "screen" | "accessibility") => api.openSystemSettings(kind).catch(() => undefined);
+  const openSettings = async () => {
+    onRequest();
+    setSettingsFailed(false);
+    try {
+      await api.openSystemSettings("screen");
+    } catch {
+      setSettingsFailed(true);
+    }
+  };
   return (
-    <>
-      <div className="card">
-        <div className="card-head">
-          <span className="card-icon">
-            <Icon name="capture" />
-          </span>
-          <h3 className="card-title">{t("onboarding.setup.screenTitle")}</h3>
-          {info && <Status ok={granted} t={t} />}
-        </div>
-        <p className="card-text">{t("onboarding.setup.screenDesc")}</p>
-        {!granted && (
-          <>
-            <div className="card-actions">
+    <div className="card">
+      <div className="card-head">
+        <span className="card-icon">
+          <Icon name="capture" />
+        </span>
+        <h3 className="card-title">{t("onboarding.setup.screenTitle")}</h3>
+        {info && !declined && <Status ok={info.screenPermission} t={t} />}
+      </div>
+      <p className="card-text">{t(declined ? "onboarding.setup.declined" : "onboarding.setup.screenDesc")}</p>
+      {info?.screenPermission && !declined && <p className="card-note">{t("onboarding.setup.monthly")}</p>}
+      {(!info?.screenPermission || declined) && (
+        <>
+          <div className="card-actions">
+            {info && !requested && (
               <Button variant="primary" busy={asking} onClick={allow}>
                 {t("onboarding.setup.allow")}
               </Button>
-              <Button icon="external" onClick={() => openPane("screen")}>
-                {t("onboarding.setup.openSettings")}
-              </Button>
-              <Button variant="ghost" icon="refresh" onClick={() => api.relaunch().catch(() => undefined)}>
-                {t("onboarding.setup.relaunch")}
-              </Button>
-            </div>
-            <p className="card-note">{t("onboarding.setup.relaunchHint")}</p>
-          </>
-        )}
-        <p className="card-note">{t("onboarding.setup.monthly")}</p>
-      </div>
-      <div className="card">
-        <div className="card-head">
-          <span className="card-icon">
-            <Icon name="keyboard" />
-          </span>
-          <h3 className="card-title">
-            {t("onboarding.setup.accessTitle")} <span className="card-optional">{t("onboarding.setup.optional")}</span>
-          </h3>
-          {info && <Status ok={info.inputPermission} t={t} />}
-        </div>
-        <p className="card-text">{t("onboarding.setup.accessDesc", { paste: formatAccelerator("Cmd+V", "macos") })}</p>
-        {info && !info.inputPermission && (
-          <div className="card-actions">
-            <Button icon="external" onClick={() => openPane("accessibility")}>
+            )}
+            <Button variant={requested ? "primary" : "secondary"} icon="external" onClick={openSettings}>
               {t("onboarding.setup.openSettings")}
             </Button>
+            {(requested || !info) && (
+              <Button icon="refresh" onClick={check}>{t("onboarding.setup.checkAccess")}</Button>
+            )}
           </div>
-        )}
+          {settingsFailed && <Notice tone="error">{t("onboarding.setup.settingsFailed")}</Notice>}
+          <p className="card-note">{t("onboarding.setup.screenPath")}</p>
+          <p className="card-note">{t("onboarding.setup.relaunchHint", { hotkey })}</p>
+          <Button variant="ghost" size="s" icon="refresh" onClick={() => api.relaunch().catch(() => setRestartFailed(true))}>
+            {t("onboarding.setup.relaunch")}
+          </Button>
+          {restartFailed && <Notice tone="error">{t("onboarding.setup.restartFailed")}</Notice>}
+        </>
+      )}
+    </div>
+  );
+}
+
+function AccessibilityCard({ t, info }: { t: TFunction; info: AppInfo | null }) {
+  return (
+    <div className="card">
+      <div className="card-head">
+        <span className="card-icon">
+          <Icon name="keyboard" />
+        </span>
+        <h3 className="card-title">
+          {t("onboarding.setup.accessTitle")} <span className="card-optional">{t("onboarding.setup.optional")}</span>
+        </h3>
+        {info && <Status ok={info.inputPermission} t={t} />}
       </div>
-    </>
+      <p className="card-text">{t("onboarding.setup.accessDesc", { paste: formatAccelerator("Cmd+V", "macos") })}</p>
+      {info && !info.inputPermission && (
+        <div className="card-actions">
+          <Button icon="external" onClick={() => api.openSystemSettings("accessibility").catch(() => undefined)}>
+            {t("onboarding.setup.openSettings")}
+          </Button>
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -7,6 +7,13 @@ on:
 permissions:
   contents: write
 
+env:
+  SENTRY_ORG: ${{ vars.SENTRY_ORG || 'wellsnap-zw' }}
+  SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT || 'wellsnap' }}
+  SENTRY_URL: ${{ vars.SENTRY_URL || 'https://sentry.io' }}
+  SENTRY_CLI_NO_TELEMETRY: '1'
+  HAS_SENTRY: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
+
 jobs:
   build:
     name: Build (${{ matrix.platform }})
@@ -65,6 +72,36 @@ jobs:
             echo "The Windows installer is not [code signed]($signing) yet: SmartScreen shows \"Windows protected your PC\" on the first run; click \"More info\", then \"Run anyway\". The macOS app is signed and notarized by Apple. [Privacy policy](https://github.com/${GITHUB_REPOSITORY}/blob/main/PRIVACY.md)."
             echo "WELLSNAP_NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
+
+      # The build gets the public ingest keys only. Keep the Sentry CI credential out of npm, Vite and Tauri.
+      - name: Configure telemetry
+        env:
+          WELLSNAP_SENTRY_DSN: ${{ secrets.WELLSNAP_SENTRY_DSN }}
+          WELLSNAP_POSTHOG_KEY: ${{ secrets.WELLSNAP_POSTHOG_KEY }}
+        shell: bash
+        run: |
+          if [ -z "$WELLSNAP_SENTRY_DSN" ] || [ -z "$WELLSNAP_POSTHOG_KEY" ]; then
+            echo "::warning::WELLSNAP_SENTRY_DSN or WELLSNAP_POSTHOG_KEY is not set: this release sends no crash reports and no statistics"
+          fi
+          # Keep JavaScript debug IDs reproducible even if the CI token is added after this release.
+          echo "WELLSNAP_SENTRY_MAPS=$RUNNER_TEMP/wellsnap-maps" >> "$GITHUB_ENV"
+          if [ "$HAS_SENTRY" = "true" ]; then
+            echo "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only" >> "$GITHUB_ENV"
+            echo "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed" >> "$GITHUB_ENV"
+          else
+            echo "::warning::SENTRY_AUTH_TOKEN is missing. Continuing without Sentry uploads. Native line numbers cannot be recovered later."
+          fi
+
+      - name: Install Sentry CLI
+        if: env.HAS_SENTRY == 'true'
+        shell: bash
+        run: npm install --prefix "$RUNNER_TEMP/sentry-cli" --no-save --ignore-scripts --no-audit --no-fund @sentry/cli@3.8.2
+
+      - name: Check Sentry access
+        if: env.HAS_SENTRY == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: node .github/scripts/sentry.mjs preflight
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -163,43 +200,6 @@ jobs:
           export_if_set TAURI_SIGNING_PRIVATE_KEY
           export_if_set TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
-      # Crash reports and anonymous statistics (src-tauri/src/telemetry): release builds compile the feature in
-      # and get the ingest keys at build time (option_env!). Without WELLSNAP_SENTRY_DSN and WELLSNAP_POSTHOG_KEY
-      # the release sends nothing; an empty WELLSNAP_POSTHOG_HOST means https://us.i.posthog.com.
-      # With SENTRY_AUTH_TOKEN the build also keeps line tables in a PDB / dSYM next to the binary (the exe
-      # itself does not grow) and uploads them to Sentry after the build. SENTRY_ORG and SENTRY_PROJECT default
-      # to the WellSnap project; set the repository variable SENTRY_URL if the token does not name its region.
-      - name: Configure telemetry
-        id: telemetry
-        env:
-          WELLSNAP_SENTRY_DSN: ${{ secrets.WELLSNAP_SENTRY_DSN }}
-          WELLSNAP_POSTHOG_KEY: ${{ secrets.WELLSNAP_POSTHOG_KEY }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_URL: ${{ vars.SENTRY_URL }}
-          SENTRY_ORG: ${{ vars.SENTRY_ORG || 'wellsnap-zw' }}
-          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT || 'wellsnap' }}
-        shell: bash
-        run: |
-          export_if_set() {
-            if [ -n "${!1}" ]; then
-              { echo "$1<<WELLSNAP_ENV_EOF"; printf '%s\n' "${!1}"; echo "WELLSNAP_ENV_EOF"; } >> "$GITHUB_ENV"
-            fi
-          }
-          if [ -z "$WELLSNAP_SENTRY_DSN" ] || [ -z "$WELLSNAP_POSTHOG_KEY" ]; then
-            echo "::warning::WELLSNAP_SENTRY_DSN or WELLSNAP_POSTHOG_KEY is not set: this release sends no crash reports and no statistics"
-          fi
-          if [ -n "$SENTRY_AUTH_TOKEN" ]; then
-            export_if_set SENTRY_AUTH_TOKEN
-            export_if_set SENTRY_URL
-            export_if_set SENTRY_ORG
-            export_if_set SENTRY_PROJECT
-            echo "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only" >> "$GITHUB_ENV"
-            echo "CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed" >> "$GITHUB_ENV"
-            echo "symbols=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::SENTRY_AUTH_TOKEN is not set: no debug symbols are uploaded, crash stacks stay unsymbolicated"
-          fi
-
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -215,21 +215,14 @@ jobs:
           args: ${{ matrix.args }} --features telemetry ${{ steps.apple.outputs.extra_args }}
           uploadUpdaterJson: ${{ steps.apple.outputs.adhoc != 'true' }}
 
-      # The cargo binary is `wellsnap` (the bundle renames it to WellSnap): its PDB on Windows, one dSYM per
-      # architecture of the universal macOS build.
-      - name: Upload debug symbols to Sentry
-        if: steps.telemetry.outputs.symbols == 'true'
-        shell: bash
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            files=(src-tauri/target/aarch64-apple-darwin/release/wellsnap.dSYM src-tauri/target/x86_64-apple-darwin/release/wellsnap.dSYM)
-          else
-            files=(src-tauri/target/release/wellsnap.pdb src-tauri/target/release/wellsnap.exe)
-          fi
-          npx --yes @sentry/cli@3.8.2 releases new "wellsnap@$version"
-          npx --yes @sentry/cli@3.8.2 debug-files upload --include-sources "${files[@]}"
-          npx --yes @sentry/cli@3.8.2 releases finalize "wellsnap@$version"
+      - name: Verify JavaScript debug IDs and record the bundle checksum
+        run: node .github/scripts/sentry.mjs verify-js
+
+      - name: Verify and upload JavaScript maps and native symbols
+        if: env.HAS_SENTRY == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: node .github/scripts/sentry.mjs upload
 
   # Copies before 0.3.0 wait 24-47 h before installing a new version on their own; latest.json can tell them
   # otherwise ("wellsnap": {"soakHours": N}, policy.rs). From 0.3.0 on there is no wait unless a release sets
@@ -249,3 +242,24 @@ jobs:
           mv "$RUNNER_TEMP/out.json" "$RUNNER_TEMP/latest.json"
           gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" "$RUNNER_TEMP/latest.json" --clobber
           jq -c '{version, wellsnap, platforms: (.platforms | keys)}' "$RUNNER_TEMP/latest.json"
+
+      # Finalize once, after both platforms have finished processing in Sentry.
+      - uses: actions/checkout@v7
+        if: env.HAS_SENTRY == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        if: env.HAS_SENTRY == 'true'
+        with:
+          node-version: 24
+
+      - name: Install Sentry CLI
+        if: env.HAS_SENTRY == 'true'
+        run: npm install --prefix "$RUNNER_TEMP/sentry-cli" --no-save --ignore-scripts --no-audit --no-fund @sentry/cli@3.8.2
+
+      - name: Finalize Sentry release
+        if: env.HAS_SENTRY == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: node .github/scripts/sentry.mjs finalize

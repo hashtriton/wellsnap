@@ -52,6 +52,16 @@ npm run tauri build    # build the installer
 
 A build from source sends no crash reports or statistics: the keys are added only by the release workflow. Rust tests: `cargo test` in `src-tauri`; frontend tests: `npm test`.
 
+### Crash diagnostics in release builds
+
+The [release workflow](.github/workflows/release.yml) records a checksum of the JavaScript and its source maps. Only the JavaScript and debug IDs go into the app. No debug archive is published on GitHub.
+
+To reproduce the checksum, use the same tag, Node 24 and `npm ci`. Set `WELLSNAP_SENTRY_MAPS` to a new empty directory outside the checkout. Run `npm run build` with the default output directory, then `node .github/scripts/sentry.mjs verify-js` and `node --test .github/scripts/sentry.test.mjs`. Compare the checksum with the release log before using the maps.
+
+The optional Actions secret `SENTRY_AUTH_TOKEN` is an [organization token](https://docs.sentry.io/product/releases/setup/release-automation/github-actions/) with the `org:ci` scope. It lets the workflow upload maps and matching native debug files to the configured project. The default is `wellsnap-zw/wellsnap` on Sentry Cloud. The workflow verifies both architectures of the macOS app and the Windows EXE before finalizing the release in Sentry.
+
+Without that token the release continues with a warning. The crash reporting settings still apply. Exact native line numbers require the PDB or dSYM from that build and cannot be recovered from a different build.
+
 ### Testing the first screenshot on macOS
 
 Use a test account on a Mac with no prior Screen Recording grant for this build. Try the steps in both English and Russian.

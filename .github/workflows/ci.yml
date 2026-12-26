@@ -36,6 +36,13 @@ jobs:
       - name: Frontend tests
         run: npx vitest run
 
+      - name: Test release debug files without credentials
+        env:
+          WELLSNAP_SENTRY_MAPS: ${{ runner.temp }}/wellsnap-maps
+        run: |
+          npx vite build
+          node --test .github/scripts/sentry.test.mjs
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

@@ -1,7 +1,8 @@
 /// <reference types="vitest/config" />
 import { defineConfig, type ConfigEnv, type PluginOption, type UserConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { Buffer } from "node:buffer";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import process from "node:process";
 
@@ -11,48 +12,48 @@ const host = process.env.TAURI_DEV_HOST;
 const pages = ["overlay", "strip", "pin", "notice", "settings", "onboarding"];
 const root = fileURLToPath(new URL(".", import.meta.url));
 
-const sentryOrg = process.env.SENTRY_ORG || "wellsnap-zw";
-
-/** Org auth tokens are sntrys_<base64 JSON>_<secret> and the JSON names the org; user tokens say nothing. */
-function tokenOrg(token: string): string | undefined {
-  const parts = token.split("_");
-  if (parts[0] !== "sntrys" || parts.length !== 3) return undefined;
-  try {
-    const org: unknown = JSON.parse(Buffer.from(parts[1], "base64").toString("utf8"))?.org;
-    return typeof org === "string" && org ? org : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-// JS crash reports (src/shared/telemetry.ts) point into minified chunks. Only `vite build` with a SENTRY_AUTH_TOKEN
-// that may write to our org injects debug ids, uploads hidden source maps to Sentry and deletes them before Tauri
-// embeds dist. Dev, vitest and every other build do not load the plugin and build no maps.
-async function sentryUpload(command: ConfigEnv["command"]): Promise<PluginOption[]> {
-  const authToken = process.env.SENTRY_AUTH_TOKEN?.trim();
-  if (command !== "build" || !authToken) return [];
-  const org = tokenOrg(authToken);
-  if (org && org !== sentryOrg) {
-    console.warn(`[sentry] SENTRY_AUTH_TOKEN is for the org "${org}", not "${sentryOrg}": source maps are not uploaded.`);
-    return [];
-  }
-  // The Sentry CLI inside the plugin reports its own errors to Sentry unless told not to.
-  process.env.SENTRY_CLI_NO_TELEMETRY ??= "1";
+// Only an explicit staging directory enables debug IDs. Vite never uploads anything, even on a developer's machine
+// with an unrelated SENTRY_AUTH_TOKEN. Tauri embeds dist, so keep the maps outside the output bundle.
+async function sentryArtifacts(command: ConfigEnv["command"]): Promise<PluginOption[]> {
+  const dir = process.env.WELLSNAP_SENTRY_MAPS;
+  if (command !== "build" || !dir) return [];
   const { sentryVitePlugin } = await import("@sentry/vite-plugin");
-  return sentryVitePlugin({
-    org: sentryOrg,
-    project: process.env.SENTRY_PROJECT || "wellsnap",
-    authToken,
-    telemetry: false,
-    // Releases (wellsnap@<version>) belong to the Rust side; debug ids do not need one.
-    release: { inject: false, create: false, finalize: false, setCommits: false },
-    // Absolute, so the maps go whatever the working directory; glob patterns want forward slashes.
-    sourcemaps: { filesToDeleteAfterUpload: [`${root.replaceAll("\\", "/")}dist/**/*.map`] },
-  });
+  return [
+    ...sentryVitePlugin({
+      authToken: "",
+      telemetry: false,
+      release: { name: "", inject: false, create: false, finalize: false, setCommits: false },
+      sourcemaps: { disable: "disable-upload" },
+    }),
+    {
+      name: "wellsnap-sentry-maps",
+      enforce: "post",
+      generateBundle: {
+        order: "post",
+        handler(output, bundle) {
+          const path = relative(output.dir ?? join(root, "dist"), dir);
+          if (!isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep)) {
+            throw new Error("WELLSNAP_SENTRY_MAPS must be outside the frontend output directory");
+          }
+          for (const chunk of Object.values(bundle)) {
+            if (chunk.type !== "chunk") continue;
+            const mapName = `${chunk.fileName}.map`;
+            const map = bundle[mapName];
+            if (!map || map.type !== "asset") throw new Error(`Missing ${mapName}`);
+            const name = join(dir, chunk.fileName);
+            mkdirSync(dirname(name), { recursive: true });
+            writeFileSync(name, chunk.code);
+            writeFileSync(`${name}.map`, map.source);
+            delete bundle[mapName];
+          }
+        },
+      },
+    },
+  ];
 }
 
 export default defineConfig(async ({ command }): Promise<UserConfig> => {
-  const sentry = await sentryUpload(command);
+  const sentry = await sentryArtifacts(command);
   return {
     plugins: [react(), ...sentry],
     clearScreen: false,
